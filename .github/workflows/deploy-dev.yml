@@ -1,0 +1,171 @@
+name: Deploy Dev Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Terraform action to perform'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+          - plan
+          - apply
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'environments/dev/**'
+      - 'modules/**'
+      - 'main.tf'
+      - 'variables.tf'
+
+env:
+  TF_VERSION: "1.5.0"
+  ENVIRONMENT: "dev"
+  WORKING_DIRECTORY: "./environments/dev"
+
+jobs:
+  deploy:
+    name: Deploy Dev Environment
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set up Cloud SDK project
+        run: gcloud config set project ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Enable required APIs
+        run: |
+          gcloud services enable \
+            compute.googleapis.com \
+            container.googleapis.com \
+            servicenetworking.googleapis.com \
+            iam.googleapis.com \
+            storage-component.googleapis.com \
+            logging.googleapis.com \
+            monitoring.googleapis.com \
+            artifactregistry.googleapis.com \
+            --project=${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Create state buckets if not exists
+        run: |
+          BUCKET_NAME="terraform-state-$(echo ${{ secrets.GCP_PROJECT_ID }})-dev"
+          if ! gsutil ls -b "gs://$BUCKET_NAME" &>/dev/null; then
+            echo "Creating bucket: $BUCKET_NAME"
+            gsutil mb -p ${{ secrets.GCP_PROJECT_ID }} -c STANDARD -l asia-south1 "gs://$BUCKET_NAME"
+            gsutil versioning set on "gs://$BUCKET_NAME"
+            echo "Bucket created successfully"
+          else
+            echo "Bucket $BUCKET_NAME already exists"
+          fi
+
+      - name: Terraform Init
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: terraform init
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: terraform fmt -check
+
+      - name: Terraform Validate
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: |
+          terraform plan -no-color -out=tfplan -detailed-exitcode
+          PLAN_EXIT_CODE=$?
+          if [ $PLAN_EXIT_CODE -eq 1 ]; then
+            echo "Error during plan"
+            exit 1
+          fi
+          echo "exit_code=$PLAN_EXIT_CODE" >> $GITHUB_OUTPUT
+
+      - name: Show Plan
+        if: always()
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: |
+          terraform show -no-color tfplan
+
+      - name: Terraform Apply
+        if: |
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: terraform apply -auto-approve tfplan
+
+      - name: Get GKE Cluster Credentials
+        if: success()
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: |
+          CLUSTER_NAME=$(terraform output -raw gke_cluster_name 2>/dev/null || echo "")
+          CLUSTER_LOCATION=$(terraform output -raw gke_cluster_location 2>/dev/null || echo "")
+          if [ ! -z "$CLUSTER_NAME" ] && [ ! -z "$CLUSTER_LOCATION" ]; then
+            echo "📦 Getting credentials for GKE cluster: $CLUSTER_NAME"
+            gcloud container clusters get-credentials "$CLUSTER_NAME" \
+              --region="$CLUSTER_LOCATION" \
+              --project=${{ secrets.GCP_PROJECT_ID }}
+            
+            echo "✅ Cluster credentials configured"
+            kubectl cluster-info || echo "⚠️  Unable to access cluster (may be private endpoint)"
+          else
+            echo "⚠️  Cluster not found in outputs"
+          fi
+
+      - name: Deployment Summary
+        if: always()
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        run: |
+          echo "## 🚀 Dev Environment Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Infrastructure Details" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          if [ -f ".terraform/terraform.tfstate" ] || terraform output vpc_name &>/dev/null; then
+            echo "| Resource | Value |" >> $GITHUB_STEP_SUMMARY
+            echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+            
+            VPC_NAME=$(terraform output -raw vpc_name 2>/dev/null || echo "N/A")
+            echo "| VPC Name | $VPC_NAME |" >> $GITHUB_STEP_SUMMARY
+            
+            CLUSTER_NAME=$(terraform output -raw gke_cluster_name 2>/dev/null || echo "N/A")
+            echo "| GKE Cluster | $CLUSTER_NAME |" >> $GITHUB_STEP_SUMMARY
+            
+            CLUSTER_ENDPOINT=$(terraform output -raw gke_cluster_endpoint 2>/dev/null || echo "N/A")
+            echo "| Cluster Endpoint | $CLUSTER_ENDPOINT |" >> $GITHUB_STEP_SUMMARY
+            
+            CLUSTER_LOCATION=$(terraform output -raw gke_cluster_location 2>/dev/null || echo "N/A")
+            echo "| Cluster Location | $CLUSTER_LOCATION |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "⚠️  No infrastructure outputs available" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Project ID:** \`${{ secrets.GCP_PROJECT_ID }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "*Deployed via GitHub Actions*" >> $GITHUB_STEP_SUMMARY
+
